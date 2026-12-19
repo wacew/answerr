@@ -1,7 +1,7 @@
 package io.github.wacew.answerr.grammars;
 
-import static io.github.wacew.answerr.AppAssertions.*;
 import static io.github.wacew.answerr.Gate.Refused.Kind.*;
+import static io.github.wacew.answerr.GateAssertions.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.github.wacew.answerr.Demands;

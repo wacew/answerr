@@ -9,9 +9,9 @@ final class Stack {
     static final long START = 1 << 12;
     static final long LOOP = 1 << 16;
     static final long MOST = 1 << 21;
+    static final long GROWTH = 4;
     private static final long FRAME = 1 << 10;
     private static final long BASE = 1 << 20;
-    private static final ThreadLocal<Long> FREE = ThreadLocal.withInitial(() -> 0L);
 
     private Stack() {}
 
@@ -25,8 +25,8 @@ final class Stack {
 
     private static <T> T run(long levels, boolean shared, Supplier<T> task) {
         long needed = Math.min(Math.max(levels, 1), MOST);
-        long actual = Math.max(needed, FREE.get());
-        long larger = Math.min(MOST, Math.max(actual * 16, START));
+        long actual = Math.max(needed, Thread.currentThread() instanceof Worker worker ? worker.free : 0);
+        long larger = Math.min(MOST, Math.max(actual * GROWTH, START));
         try {
             return once(needed, shared, task);
         } catch (StackOverflowError overflow) {
@@ -38,34 +38,28 @@ final class Stack {
     }
 
     private static <T> T once(long needed, boolean shared, Supplier<T> task) {
-        long free = FREE.get();
-        if (free < needed) {
+        if (!(Thread.currentThread() instanceof Worker worker) || worker.free < needed) {
             return fresh(needed, shared, task);
         }
-        FREE.set(shared ? free : free - needed);
+        long free = worker.free;
+        worker.free = shared ? free : free - needed;
         try {
             return task.get();
         } finally {
-            FREE.set(free);
+            worker.free = free;
         }
     }
 
     private static <T> T fresh(long levels, boolean shared, Supplier<T> task) {
         try {
-            return CompletableFuture.supplyAsync(
-                            () -> {
-                                FREE.set(shared ? levels : 0L);
-                                return task.get();
-                            },
-                            runnable -> {
-                                Thread thread = new Thread(null, runnable, "answerr", BASE + levels * FRAME);
-                                thread.setDaemon(true);
-                                try {
-                                    thread.start();
-                                } catch (OutOfMemoryError refused) {
-                                    throw new Unavailable(levels);
-                                }
-                            })
+            return CompletableFuture.supplyAsync(task, runnable -> {
+                        Worker worker = new Worker(runnable, levels, shared ? levels : 0);
+                        try {
+                            worker.start();
+                        } catch (OutOfMemoryError refused) {
+                            throw new Unavailable(levels);
+                        }
+                    })
                     .join();
         } catch (CompletionException e) {
             if (e.getCause() instanceof RuntimeException runtime) {
@@ -78,10 +72,21 @@ final class Stack {
         }
     }
 
+    private static final class Worker extends Thread {
+
+        private long free;
+
+        private Worker(Runnable task, long levels, long free) {
+            super(null, task, "answerr", BASE + levels * FRAME);
+            this.free = free;
+            setDaemon(true);
+        }
+    }
+
     static final class Unavailable extends OutOfMemoryError {
 
         Unavailable(long levels) {
-            super("cannot start a thread with a stack of " + levels + " levels");
+            super("the system cannot start a thread with a stack of " + levels + " levels");
         }
     }
 }

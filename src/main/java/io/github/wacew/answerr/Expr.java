@@ -2,10 +2,15 @@ package io.github.wacew.answerr;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.Objects;
 
 public sealed interface Expr {
 
     record Atom(String text) implements Expr {
+        public Atom {
+            Objects.requireNonNull(text, "text");
+        }
+
         @Override
         public String toString() {
             return text;
@@ -13,6 +18,11 @@ public sealed interface Expr {
     }
 
     record Unary(String operator, Expr operand) implements Expr {
+        public Unary {
+            Objects.requireNonNull(operator, "operator");
+            Objects.requireNonNull(operand, "operand");
+        }
+
         @Override
         public boolean equals(Object other) {
             return other instanceof Expr expr && same(this, expr);
@@ -30,6 +40,12 @@ public sealed interface Expr {
     }
 
     record Binary(String operator, Expr left, Expr right) implements Expr {
+        public Binary {
+            Objects.requireNonNull(operator, "operator");
+            Objects.requireNonNull(left, "left");
+            Objects.requireNonNull(right, "right");
+        }
+
         @Override
         public boolean equals(Object other) {
             return other instanceof Expr expr && same(this, expr);

@@ -22,7 +22,6 @@ import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.TokenStream;
 import org.antlr.v4.runtime.misc.Interval;
-import org.antlr.v4.runtime.tree.ParseTree;
 
 public final class Gate<A> {
 
@@ -43,19 +42,43 @@ public final class Gate<A> {
             Function<TokenStream, P> parser,
             Function<P, C> rule,
             Function<C, A> lowering) {
+        Objects.requireNonNull(lexer, "lexer");
+        Objects.requireNonNull(parser, "parser");
+        Objects.requireNonNull(rule, "rule");
+        Objects.requireNonNull(lowering, "lowering");
         long rules = parser.apply(new CommonTokenStream(new ListTokenSource(List.of())))
                 .getRuleNames()
                 .length;
         return new Gate<>(
                 lexer,
-                (tokens, setup) -> {
+                (input, tokens, setup) -> {
                     P recognizer = parser.apply(tokens);
                     setup.accept(recognizer);
                     C tree = rule.apply(recognizer);
-                    return new Parse<>(tree, () -> lowering.apply(tree));
+                    return new Parse<>(
+                            tree,
+                            () -> returned(
+                                    lowering.apply(tree),
+                                    "the lowering",
+                                    input,
+                                    "; ANTLR visitors return null for rules they do not override"));
                 },
                 rules,
                 Demands.unlimited());
+    }
+
+    public <B> Gate<B> map(Function<? super A, ? extends B> next) {
+        Objects.requireNonNull(next, "next");
+        return new Gate<>(
+                lexer,
+                (input, tokens, setup) -> {
+                    Parse<A> parse = entry.parse(input, tokens, setup);
+                    return new Parse<>(
+                            parse.tree(),
+                            () -> returned(next.apply(parse.run().get()), "the function given to map", input, ""));
+                },
+                rules,
+                capacity);
     }
 
     public Demands capacity() {
@@ -63,7 +86,11 @@ public final class Gate<A> {
     }
 
     public Gate<A> capacity(UnaryOperator<Demands> adjust) {
-        return new Gate<>(lexer, entry, rules, Objects.requireNonNull(adjust.apply(capacity), "capacity"));
+        return new Gate<>(
+                lexer,
+                entry,
+                rules,
+                Objects.requireNonNull(adjust.apply(capacity), "the capacity function returned null"));
     }
 
     public Verdict<A> infer(String input) {
@@ -88,14 +115,34 @@ public final class Gate<A> {
         CommonTokenStream tokens = new CommonTokenStream(scanner);
         try {
             tokens.fill();
-        } catch (Stop stop) {
-            Meter meter = new Meter(capacity);
+        } catch (RuntimeException | StackOverflowError failure) {
+            int start = scanner._tokenStartCharIndex;
+            String culprit = slice(chars, start, chars.index());
+            Stop stop = switch (failure) {
+                case Stop thrown -> thrown;
+                case StackOverflowError overflow ->
+                    new Stop(
+                            Refused.Kind.STACK,
+                            start,
+                            chars.index(),
+                            culprit,
+                            "the lexer overflows the stack, so a lexer action or predicate may recurse"
+                                    + " without end");
+                default ->
+                    new Stop(
+                            Refused.Kind.LEXICAL,
+                            start,
+                            chars.index(),
+                            culprit,
+                            Objects.requireNonNullElse(failure.getMessage(), failure.toString()));
+            };
+            Meter meter = new Meter(capacity, chars);
             meter.count(tokens);
             return refuse(chars, stop, meter);
         }
         long bound = Math.min(rules * tokens.getNumberOfOnChannelTokens(), Stack.MOST);
-        for (long stack = Math.min(bound, Stack.START); ; stack = Math.min(bound, stack * 16)) {
-            Verdict<A> verdict = decide(chars, tokens, stack, stack == bound);
+        for (long stack = Math.min(bound, Stack.START); ; stack = Math.min(bound, stack * Stack.GROWTH)) {
+            Verdict<A> verdict = decide(input, chars, tokens, stack, stack == bound);
             if (verdict != null) {
                 return verdict;
             }
@@ -108,7 +155,7 @@ public final class Gate<A> {
         if (verdict instanceof Admitted<A> ticket) {
             return ticket;
         }
-        throw refute(input, verdict.toString(), verdict, certificate);
+        throw Refutation.of(input, verdict.toString(), verdict, certificate);
     }
 
     public Admitted<A> certify(String input, Meaning<A> meaning, Answer<?, False> certificate) {
@@ -118,52 +165,51 @@ public final class Gate<A> {
         Demands demands = verdict.demands();
         String mismatch = Stack.pool(Math.max(demands.tokens() + 1, demands.depth()), () -> {
             Optional<A> expected = meaning.of(input);
-            if (verdict instanceof Admitted<A> ticket) {
-                A actual = ticket.run();
-                if (expected.isPresent() && expected.get().equals(actual)) {
-                    return null;
-                }
-                return "admitted as " + actual + " but means "
-                        + expected.map(String::valueOf).orElse("nothing");
+            if (!(verdict instanceof Admitted<A> ticket)) {
+                return expected.map(value -> "expected " + value + ", got " + verdict)
+                        .orElse(verdict + "; the meaning refuses it too");
             }
-            return verdict + " but means " + expected.map(String::valueOf).orElse("nothing");
+            if (expected.isEmpty()) {
+                return "the meaning refuses it, but the gate admits it";
+            }
+            A actual = ticket.run();
+            return expected.get().equals(actual)
+                    ? null
+                    : "expected " + expected.get() + ", but the gate admits it as " + actual;
         });
         if (mismatch == null && verdict instanceof Admitted<A> ticket) {
             return ticket;
         }
-        throw refute(input, mismatch, verdict, certificate);
+        throw Refutation.of(input, mismatch, verdict, certificate);
     }
 
-    private static Refutation refute(String input, String reason, Verdict<?> verdict, Answer<?, False> certificate) {
-        certificate.apply(claim -> {
-            throw new Refutation(input, reason, verdict, claim);
-        });
-        return new Refutation(input, reason, verdict, null);
-    }
-
-    private Verdict<A> decide(CharStream chars, CommonTokenStream tokens, long stack, boolean last) {
+    private Verdict<A> decide(String input, CharStream chars, CommonTokenStream tokens, long stack, boolean last) {
         try {
-            return Stack.supply(stack, () -> attempt(chars, tokens, stack, last));
+            return Stack.supply(stack, () -> attempt(input, chars, tokens, stack, last));
         } catch (Stack.Unavailable unavailable) {
             tokens.seek(0);
             return exhausted(chars, tokens, unavailable.getMessage());
         } catch (StackOverflowError overflow) {
-            return exhausted(chars, tokens, "stack overflow even on a larger stack");
+            return exhausted(
+                    chars,
+                    tokens,
+                    "the stack overflows even after a retry on a larger one, "
+                            + "so an action or a predicate may recurse without end");
         }
     }
 
     private Verdict<A> exhausted(CharStream chars, CommonTokenStream tokens, String reason) {
-        Meter meter = new Meter(capacity);
+        Meter meter = new Meter(capacity, chars);
         meter.count(tokens);
         return refuse(chars, new Stop(Refused.Kind.STACK, tokens.LT(1), reason), meter);
     }
 
-    private Verdict<A> attempt(CharStream chars, CommonTokenStream tokens, long stack, boolean last) {
+    private Verdict<A> attempt(String input, CharStream chars, CommonTokenStream tokens, long stack, boolean last) {
         tokens.seek(0);
-        Meter meter = new Meter(capacity);
+        Meter meter = new Meter(capacity, chars);
         meter.count(tokens);
         try {
-            Parse<A> parse = entry.parse(tokens, parser -> {
+            Parse<A> parse = entry.parse(input, tokens, parser -> {
                 parser.removeErrorListeners();
                 parser.addErrorListener(new BaseErrorListener() {
                     @Override
@@ -185,11 +231,11 @@ public final class Gate<A> {
             Token next = tokens.LT(1);
             if (next.getType() != Token.EOF) {
                 throw new Stop(
-                        Refused.Kind.TRAILING, next, "extraneous input '" + next.getText() + "' expecting <EOF>");
+                        Refused.Kind.TRAILING, next, "input continues after a complete " + meter.rule(parse.tree()));
             }
             meter.tree(parse.tree());
             meter.verify();
-            return new Admitted<>(parse.tree(), meter.demands(), parse.run());
+            return new Admitted<>(meter.demands(), parse.run());
         } catch (Stop stop) {
             return refuse(chars, stop, meter);
         } catch (Deeper deeper) {
@@ -198,16 +244,29 @@ public final class Gate<A> {
     }
 
     private static <A> Refused<A> refuse(CharStream chars, Stop stop, Meter meter) {
+        String before = slice(chars, 0, stop.start - 1);
+        int newline = before.lastIndexOf('\n');
         return new Refused<>(
                 stop.kind,
-                slice(chars, 0, stop.start - 1).strip(),
+                (int) before.chars().filter(c -> c == '\n').count() + 1,
+                before.codePointCount(newline + 1, before.length()),
+                before.strip(),
                 stop.culprit,
                 slice(chars, stop.stop + 1, chars.size() - 1).strip(),
                 stop.reason,
                 meter.demands());
     }
 
-    private static String slice(CharStream chars, int start, int stop) {
+    private static <T> T returned(T value, String stage, String input, String hint) {
+        if (value == null) {
+            String source = Refutation.source(input);
+            throw new NullPointerException(
+                    stage + " returned null" + (source.isEmpty() ? "" : " for " + source) + hint);
+        }
+        return value;
+    }
+
+    static String slice(CharStream chars, int start, int stop) {
         int from = Math.max(0, start);
         int to = Math.min(chars.size() - 1, stop);
         return from > to ? "" : chars.getText(Interval.of(from, to));
@@ -219,26 +278,25 @@ public final class Gate<A> {
 
     public static final class Admitted<A> implements Verdict<A> {
 
-        private final ParseTree plan;
         private final Demands demands;
-        private final Supplier<A> machine;
+        private Supplier<A> machine;
+        private A answer;
 
-        private Admitted(ParseTree plan, Demands demands, Supplier<A> machine) {
-            this.plan = plan;
+        private Admitted(Demands demands, Supplier<A> machine) {
             this.demands = demands;
             this.machine = machine;
-        }
-
-        public ParseTree plan() {
-            return plan;
         }
 
         public Demands demands() {
             return demands;
         }
 
-        public A run() {
-            return Stack.supply(demands.depth(), machine);
+        public synchronized A run() {
+            if (machine != null) {
+                answer = Stack.supply(demands.depth(), machine);
+                machine = null;
+            }
+            return answer;
         }
 
         @Override
@@ -247,8 +305,29 @@ public final class Gate<A> {
         }
     }
 
-    public record Refused<A>(Kind kind, String prefix, String culprit, String suffix, String reason, Demands demands)
+    public record Refused<A>(
+            Kind kind,
+            int line,
+            int column,
+            String prefix,
+            String culprit,
+            String suffix,
+            String reason,
+            Demands demands)
             implements Verdict<A> {
+
+        public Refused {
+            Objects.requireNonNull(kind, "kind");
+            Objects.requireNonNull(prefix, "prefix");
+            Objects.requireNonNull(culprit, "culprit");
+            Objects.requireNonNull(suffix, "suffix");
+            Objects.requireNonNull(reason, "reason");
+            Objects.requireNonNull(demands, "demands");
+            if (line < 1 || column < 0) {
+                throw new IllegalArgumentException(
+                        "lines count from 1 and columns from 0, so " + line + ":" + column + " is no position");
+            }
+        }
 
         public enum Kind {
             LEXICAL,
@@ -260,12 +339,12 @@ public final class Gate<A> {
 
         @Override
         public String toString() {
-            return kind + " at '" + culprit + "' after '" + prefix + "': " + reason;
+            return kind + " at " + line + ":" + column + " '" + culprit + "': " + reason;
         }
     }
 
     private interface Entry<A> {
-        Parse<A> parse(TokenStream tokens, Consumer<Parser> setup);
+        Parse<A> parse(String input, TokenStream tokens, Consumer<Parser> setup);
     }
 
     private record Parse<A>(ParserRuleContext tree, Supplier<A> run) {}
@@ -288,7 +367,12 @@ public final class Gate<A> {
         }
 
         Stop(Refused.Kind kind, Token token, String reason) {
-            this(kind, token.getStartIndex(), token.getStopIndex(), token.getText(), reason);
+            this(
+                    kind,
+                    token.getStartIndex(),
+                    token.getStopIndex(),
+                    Objects.requireNonNullElse(token.getText(), ""),
+                    reason);
         }
     }
 

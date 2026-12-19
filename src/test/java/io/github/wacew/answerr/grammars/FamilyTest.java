@@ -21,6 +21,7 @@ class FamilyTest {
     void refusesFamiliesItCannotCount() {
         assertThrows(ArithmeticException.class, () -> Family.words("a b c d e f g h i j", 20));
         assertThrows(IllegalArgumentException.class, () -> Family.words(" ", 3));
+        assertThrows(IllegalArgumentException.class, () -> Family.words("a b a", 3));
         assertThrows(
                 IndexOutOfBoundsException.class, () -> Family.words("a b", 2).get(7));
     }

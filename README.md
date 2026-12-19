@@ -5,125 +5,202 @@ ANTLR 4.
 
 ## Install
 
-Maven:
+<details>
+
+<summary>Using Maven</summary>
+
+<h6 align="right">pom.xml</h6>
 
 ```xml
 <dependency>
     <groupId>io.github.wacew</groupId>
     <artifactId>answerr</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
     <scope>test</scope>
 </dependency>
 ```
 
-Gradle:
+</details>
+
+<details>
+
+<summary>Using Gradle (Kotlin)</summary>
+
+<h6 align="right">build.gradle.kts</h6>
 
 ```kotlin
-testImplementation("io.github.wacew:answerr:0.1.0")
+testImplementation("io.github.wacew:answerr:0.2.0")
 ```
+
+</details>
 
 Requires Java 21 or later. `antlr4-runtime` comes from your project.
 
-## Example
+## Usage
+
+### 1. Define a `Precedence` and a `Gate`
 
 ```java
 import static io.github.wacew.answerr.AppAssertions.*;
 import static io.github.wacew.answerr.Gate.Refused.Kind.*;
 
-class CalculatorTest {
+static final Precedence MATH =
+        Precedence.lowestFirst().left("+", "-").left("*", "/").prefix("+", "-").right("^");
 
-    static final Precedence MATH =
-            Precedence.lowestFirst().left("+", "-").left("*", "/").prefix("+", "-").right("^");
+static final Gate<Expr> CALCULATOR =
+        Gate.of(calculatorLexer::new, calculatorParser::new, calculatorParser::expression, MATH::lower);
+```
 
-    static final Gate<Expr> CALCULATOR =
-            Gate.of(calculatorLexer::new, calculatorParser::new, calculatorParser::expression, MATH::lower);
+### 2. Parse or assert inputs
 
-    @Test
-    void calculator() {
-        assertAdmits(CALCULATOR, "1 + 2 * 3", "(1 + (2 * 3))");
-        assertRefuses(CALCULATOR, "1 + * 3", SYNTAX, "*");
-        assertIff(CALCULATOR, MATH, Family.words("x - * ^ ( )", 6));
-    }
+```java
+assertAdmits(CALCULATOR, "1 + 2 * 3", "(1 + (2 * 3))");
+assertRefuses(CALCULATOR, "1 + * 3", SYNTAX, "*");
+```
+
+`gate.infer(input)` returns `Gate.Admitted<A>` or `Gate.Refused<A>` with no
+error recovery and no trailing input. `Admitted.run()` lowers once and caches
+the result; `gate.map(f)` chains onto it.
+
+### 3. Check equivalence against a `Meaning`
+
+```java
+assertIff(CALCULATOR, MATH, Family.words("x - * ^ ( )", 6));
+```
+
+#### Result:
+
+```text
+least counterexample '- x ^ x' (#493): expected (- (x ^ x)), got ((- x) ^ x)
+```
+
+> [!WARNING]
+> Lowerings and `map` run on the gate's thread, so avoid caller `ThreadLocal`
+> state. Returning `null` throws `NullPointerException`.
+
+## Refusal Kinds
+
+Every `Gate.Refused<A>` carries `kind`, `line` (1-based), `column` (0-based code
+points), `prefix`, `culprit`, `suffix`, `reason`, and `demands`.
+
+- `LEXICAL`: lexer error or thrown `RuntimeException`[^lexer_ex]
+- `SYNTAX`: first parser error, without recovery
+- `TRAILING`: input remains after the entry rule
+- `CAPACITY`: valid parse exceeding configured `Demands`[^post_parse]
+- `STACK`: depth over 2,097,152 levels, stack overflow, or thread creation
+  failure[^stack_note]
+
+[^lexer_ex]: The reason is the exception's message, or `toString()` if null.
+
+[^post_parse]: Checked after parsing at the earliest offending token; does not
+    abort costly parses early.
+
+[^stack_note]: Each parse and `Admitted.run()` uses a dedicated daemon thread
+    sized from 4,096 up to 2,097,152 (`1 << 21`) levels, capped at
+    `rules * onChannelTokens`.
+
+> [!IMPORTANT]
+> Only `LEXICAL`, `SYNTAX`, and `TRAILING` mean invalid input. `CAPACITY` always
+> means valid input; `STACK` is undecided.
+
+## Demands
+
+Every verdict records six component-wise metrics (`Demands.zero()`,
+`Demands.unlimited()` by default, `within`, `max`, and fluent setters):
+
+- `tokens`: default-channel tokens, excluding `<EOF>`
+- `depth`: parse-tree rule depth (root is 1)
+- `lookahead`: max default-channel tokens examined by one prediction (min 1,
+  `<EOF>` included)
+- `fullContext`: full-context fallbacks (`LL_Fallback`)
+- `transitions`: ATN transitions in full-context predictions
+  (`LL_ATNTransitions`)
+- `ambiguities`: decisions with multiple valid derivations
+  (`LL_EXACT_AMBIG_DETECTION`)
+
+```java
+TINYC.capacity(c -> c.ambiguities(0)).infer("if (a) if (b) c; else d;");
+```
+
+#### Result:
+
+```text
+CAPACITY at 1:0 'if': ambiguities 1 in rule statement, over the capacity of 0: alternatives 1 and 2 both fit after reading 'if (a) if (b) c; else d;', and ANTLR takes 1
+```
+
+## Meaning and Precedence
+
+- `Meaning<A>`: `Optional<A> of(String)` without invoking the parser;
+  `Meaning.always(v)` returns `v` for all inputs
+- `Precedence`: `lowestFirst()` with `left`, `right`, `nonassoc`[^nonassoc], and
+  `prefix`[^prefix]; splits on whitespace, parentheses, and symbolic operators[^lexer_split]
+- `Precedence.lower(ParseTree)`: folds flat chains left-to-right into `Expr`
+  (`Atom`, `Unary`, `Binary`)[^lower_note]
+
+[^nonassoc]: Rejects unparenthesized chains at the same level (`a == b == c`);
+    allows `a == (b == c)`.
+
+[^prefix]: Operand spans its own level and higher levels: `x ^ - y ^ z` becomes
+    `(x ^ (- (y ^ z)))`.
+
+[^lexer_split]: Use `tokenizedBy(lexer)` to split with an ANTLR lexer instead
+    (keeps literals like `1e-5` whole). Operators cannot be empty, contain
+    whitespace or parentheses, or repeat within prefix or infix levels.
+
+[^lower_note]: Iterative (safe on deep trees); ignores `<EOF>`; throws
+    `IllegalArgumentException` on unknown shapes or bare operator leaves.
+
+## Certificates
+
+`Answer<G, B>` is `(G -> B) -> B` (`of`, `map`, `flatMap`).
+`gate.certify(input, meaning, cert)` also checks the lowered value against
+`meaning`[^claim_note].
+
+```java
+for (Path path : programs) {
+    PROGRAM.certify(Files.readString(path), Answer.of(path));
 }
 ```
 
-`Gate.of` takes the generated lexer and parser, the entry rule, and a lowering
-that turns an admitted parse tree into your own value. `assertIff` compares the
-gate against `MATH` on every word of up to six tokens in order and stops at the
-first counterexample. On `calculator.g4` the test fails, because the grammar
-binds the sign tighter than the power:
+#### Result:
 
-```
-- x ^ x (#493): expected (- (x ^ x)), got ((- x) ^ x)
+```text
+config.json: SYNTAX at 3:10 ',': mismatched input ',' expecting {'{', '[', 'true', 'false', 'null', STRING, NUMBER}
+3 |   "port": ,
+  |           ^
 ```
 
-## Overview
+[^claim_note]: `Refutation` exposes `verdict()` and `claim()`. Single-line
+    claims prefix the message; multi-line claims are omitted.
 
-### Meaning
+## Families and Assertions
 
-`Meaning<A>` maps an input to a value of type `A`, or to nothing, without
-invoking the parser. `Precedence` builds one from an operator table, lowest
-level first, and splits its input at spaces, parentheses, and symbolic
-operators; `tokenizedBy(lexer)` splits it with an ANTLR lexer instead, which
-keeps literals such as `1e-5` whole. `Precedence.lower` turns a parse tree over
-the same operators into an `Expr`, folding flat operator chains to the left, and
-throws `IllegalArgumentException` on shapes it does not recognize.
+- `Family.words(alphabet, maxLength)`: shortlex order starting at `""`
+- `Family.of(list)` / `Family.of(size, index -> ...)`: custom indexed families
+- `family.check(gate, meaning)`: returns
+  `Check(queries, admitted, peak, divergence)`[^check_note]
 
-### Exact parsing
+[^check_note]: Counterexample `k` takes `k + 1` queries. Empty meaning agrees
+    only with `LEXICAL`, `SYNTAX`, or `TRAILING` (no lowering runs on admitted
+    mismatches). `peak()` joins the demands of admitted words checked. Ambiguous
+    counterexamples say so; use `capacity(c -> c.ambiguities(0))` to reject them
+    all.
 
-`gate.infer(input)` runs without error recovery and does not ignore trailing
-input. It admits the input or refuses it as `LEXICAL`, `SYNTAX`, `TRAILING`, or
-`CAPACITY` at the failing token, keeping the prefix before it and the suffix
-after it.
+Static methods in `io.github.wacew.answerr.AppAssertions`:
 
-The gate supplies its own stack: each parse, and each `run()` of an admitted
-tree, happens on a thread sized for the input. Input that needs more than about
-two million levels is refused as `STACK`, the only refusal that does not depend
-on whether the input is valid.
-
-### Demands and capacity
-
-Every verdict records the `Demands` of the parse:
-
-- `tokens`: tokens on the default channel
-- `depth`: parse-tree depth
-- `lookahead`: the most tokens a single prediction examined
-- `fullContext`: predictions that needed full context
-- `transitions`: ATN transitions taken by those predictions
-- `ambiguities`: decisions where the input really has two derivations
-
-Demands depend only on the input and the grammar.
-`gate.capacity(c -> c.lookahead(1))` bounds them. Input that parses but exceeds
-a bound is refused as `CAPACITY`, so `CAPACITY` always means valid input.
-Nothing is bounded by default.
-
-### Admitted trees
-
-`Gate.Admitted` can only be created by a `Gate`. `run()` executes the lowering
-function on the admitted tree.
-
-### Certificates
-
-`Answer<G, B>` is the answer monad `(G -> B) -> B`.
-`gate.certify(input, certificate)` returns the gate's ticket; if the gate
-refuses, the certificate receives the refutation and the call ends in
-`Refutation`. `gate.certify(input, meaning, certificate)` also requires the
-admitted value to equal the meaning's, which is what
-`assertAdmits(gate, input, meaning)` checks.
-
-### Input families
-
-`Family.words(alphabet, n)` enumerates every word of up to `n` tokens in
-shortlex order, and `Family.of(n, i -> ...)` builds any indexed family.
-Reporting counterexample `k` takes `k + 1` queries.
+- `assertAdmits(gate, input)` / `(gate, input, meaning)` /
+  `(gate, input, expected [, cert])`
+- `assertRefuses(gate, input, kind, culprit [, cert])`
+- `assertIff(gate, meaning, family)`
+- `assertCounterexample(gate, meaning, family, input)`
 
 ## Tests
 
-The tests run against `calculator`, `arithmetic`, `JSON`, and `tinyc` from
-[grammars-v4](https://github.com/antlr/grammars-v4), plus two small grammars:
-one that separates real ambiguity from a resolvable full-context conflict, and
-one whose action exhausts the stack.
+Tested against `calculator`, `arithmetic`, `JSON`, and `tinyc` from
+[grammars-v4](https://github.com/antlr/grammars-v4), plus three small grammars
+(full-context conflict vs real ambiguity, stack-exhausting action, and
+leading-only signs).
 
 ## License
 
-[MIT-0](LICENSE).
+`answerr` is licensed under [MIT-0](LICENSE).

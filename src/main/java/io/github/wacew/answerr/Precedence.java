@@ -1,12 +1,17 @@
 package io.github.wacew.answerr;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.StringJoiner;
 import java.util.function.Function;
-import java.util.stream.Collectors;
 import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
@@ -29,6 +34,8 @@ public final class Precedence implements Meaning<Expr> {
 
     private record Level(Fixity fixity, Set<String> operators) {}
 
+    private record Visit(ParseTree node, List<Object> items) {}
+
     private final List<Level> levels;
     private final List<String> symbols;
     private final Function<CharStream, ? extends Lexer> lexer;
@@ -38,7 +45,7 @@ public final class Precedence implements Meaning<Expr> {
         this.lexer = lexer;
         this.symbols = levels.stream()
                 .flatMap(level -> level.operators().stream())
-                .filter(operator -> operator.chars().noneMatch(Character::isLetterOrDigit))
+                .filter(operator -> operator.codePoints().noneMatch(Character::isLetterOrDigit))
                 .distinct()
                 .toList();
     }
@@ -68,13 +75,20 @@ public final class Precedence implements Meaning<Expr> {
     }
 
     private Precedence then(Fixity fixity, String... operators) {
+        if (operators.length == 0) {
+            throw new IllegalArgumentException("a precedence level needs at least one operator");
+        }
+        Set<String> declared = new HashSet<>();
         for (String operator : operators) {
+            Objects.requireNonNull(operator, "operator");
             if (operator.isEmpty()
-                    || operator.chars().anyMatch(c -> Character.isWhitespace(c) || c == '(' || c == ')')) {
-                throw new IllegalArgumentException("invalid operator '" + operator + "'");
+                    || operator.codePoints().anyMatch(c -> Character.isWhitespace(c) || c == '(' || c == ')')) {
+                throw new IllegalArgumentException("invalid operator '" + operator
+                        + "': an operator cannot be empty or contain spaces or parentheses");
             }
-            if (level(operator, fixity == Fixity.PREFIX) >= 0) {
-                throw new IllegalArgumentException("operator '" + operator + "' declared twice");
+            if (level(operator, fixity == Fixity.PREFIX) >= 0 || !declared.add(operator)) {
+                throw new IllegalArgumentException((fixity == Fixity.PREFIX ? "prefix" : "infix") + " operator '"
+                        + operator + "' is declared twice");
             }
         }
         List<Level> next = new ArrayList<>(levels);
@@ -99,56 +113,103 @@ public final class Precedence implements Meaning<Expr> {
     public Expr lower(ParseTree tree) {
         if (tree instanceof TerminalNode leaf) {
             if (operator(leaf.getText())) {
-                throw new IllegalArgumentException("operator '" + leaf.getText() + "' in operand position");
+                throw new IllegalArgumentException(
+                        "cannot lower '" + leaf.getText() + "': an operator stands where an operand belongs");
             }
             return new Expr.Atom(leaf.getText());
         }
-        List<ParseTree> parts = new ArrayList<>();
-        for (int i = 0; i < tree.getChildCount(); i++) {
-            if (!(tree.getChild(i) instanceof TerminalNode end
-                    && end.getSymbol().getType() == Token.EOF)) {
-                parts.add(tree.getChild(i));
+        Map<ParseTree, Expr> lowered = new IdentityHashMap<>();
+        Deque<Visit> pending = new ArrayDeque<>(List.of(visit(tree)));
+        while (!pending.isEmpty()) {
+            Visit visit = pending.peek();
+            List<ParseTree> waiting = visit.items().stream()
+                    .filter(item -> item instanceof ParseTree part && !lowered.containsKey(part))
+                    .map(ParseTree.class::cast)
+                    .toList();
+            if (waiting.isEmpty()) {
+                pending.pop();
+                lowered.put(visit.node(), combine(visit, lowered));
+            } else {
+                waiting.reversed().forEach(part -> pending.push(visit(part)));
             }
         }
-        int last = parts.size() - 1;
-        if (parts.size() == 1) {
-            return lower(parts.get(0));
-        }
-        if (parts.size() == 3 && "(".equals(token(parts.get(0))) && ")".equals(token(parts.get(2)))) {
-            return lower(parts.get(1));
-        }
-        if (parts.size() >= 2
-                && operand(parts.get(last))
-                && parts.subList(0, last).stream().allMatch(part -> level(token(part), true) >= 0)) {
-            Expr operand = lower(parts.get(last));
-            for (int i = last - 1; i >= 0; i--) {
-                operand = new Expr.Unary(token(parts.get(i)), operand);
-            }
-            return operand;
-        }
-        if (parts.size() >= 3 && parts.size() % 2 == 1 && chain(parts)) {
-            Expr left = lower(parts.get(0));
-            for (int i = 1; i < last; i += 2) {
-                left = new Expr.Binary(token(parts.get(i)), left, lower(parts.get(i + 1)));
-            }
-            return left;
-        }
-        throw new IllegalArgumentException(
-                "cannot lower '" + parts.stream().map(ParseTree::getText).collect(Collectors.joining(" ")) + "'");
+        return lowered.get(tree);
     }
 
-    private boolean chain(List<ParseTree> parts) {
-        for (int i = 0; i < parts.size(); i++) {
-            if (i % 2 == 0 ? !operand(parts.get(i)) : level(token(parts.get(i)), false) < 0) {
-                return false;
+    private Visit visit(ParseTree node) {
+        List<Object> items = new ArrayList<>();
+        for (int i = 0; i < node.getChildCount(); i++) {
+            ParseTree part = node.getChild(i);
+            String token = token(part);
+            if (part instanceof TerminalNode end && end.getSymbol().getType() == Token.EOF) {
+                continue;
+            }
+            if (token != null && operator(token)) {
+                items.add(token);
+            } else if (part instanceof TerminalNode leaf) {
+                items.add(new Expr.Atom(leaf.getText()));
+            } else {
+                items.add(part);
             }
         }
-        return true;
+        return new Visit(node, items);
     }
 
-    private boolean operand(ParseTree part) {
-        String token = token(part);
-        return token == null || !operator(token);
+    private Expr combine(Visit visit, Map<ParseTree, Expr> lowered) {
+        List<Object> items = visit.items().stream()
+                .map(item -> item instanceof ParseTree part ? lowered.get(part) : item)
+                .toList();
+        int[] at = {0};
+        Expr expr = chain(items, at);
+        if (expr == null || at[0] != items.size()) {
+            StringJoiner text = new StringJoiner(" ");
+            for (int i = 0; i < visit.node().getChildCount(); i++) {
+                if (!(visit.node().getChild(i) instanceof TerminalNode end
+                        && end.getSymbol().getType() == Token.EOF)) {
+                    text.add(visit.node().getChild(i).getText());
+                }
+            }
+            throw new IllegalArgumentException("cannot lower '" + text
+                    + "': it is not an atom, a parenthesized expression, or an operator application from the table");
+        }
+        return expr;
+    }
+
+    private Expr chain(List<Object> items, int[] at) {
+        Expr left = unit(items, at);
+        while (left != null
+                && at[0] < items.size()
+                && items.get(at[0]) instanceof String operator
+                && level(operator, false) >= 0) {
+            at[0]++;
+            Expr right = unit(items, at);
+            left = right == null ? null : new Expr.Binary(operator, left, right);
+        }
+        return left;
+    }
+
+    private Expr unit(List<Object> items, int[] at) {
+        List<String> prefixes = new ArrayList<>();
+        while (at[0] < items.size() && items.get(at[0]) instanceof String operator && level(operator, true) >= 0) {
+            prefixes.add(operator);
+            at[0]++;
+        }
+        Expr operand = null;
+        if (at[0] < items.size() && items.get(at[0]) instanceof Expr expr) {
+            operand = expr;
+            at[0]++;
+        } else if (at[0] < items.size() && "(".equals(items.get(at[0]))) {
+            at[0]++;
+            operand = chain(items, at);
+            if (operand == null || at[0] == items.size() || !")".equals(items.get(at[0]))) {
+                return null;
+            }
+            at[0]++;
+        }
+        for (int i = prefixes.size() - 1; operand != null && i >= 0; i--) {
+            operand = new Expr.Unary(prefixes.get(i), operand);
+        }
+        return operand;
     }
 
     private boolean operator(String token) {
@@ -188,7 +249,7 @@ public final class Precedence implements Meaning<Expr> {
                     tokens.add(token.getText());
                 }
             }
-        } catch (ParseCancellationException refused) {
+        } catch (RuntimeException refused) {
             return Optional.empty();
         }
         return Optional.of(tokens);
@@ -196,13 +257,13 @@ public final class Precedence implements Meaning<Expr> {
 
     private List<String> tokens(String input) {
         List<String> tokens = new ArrayList<>();
-        for (String word : input.strip().split("\\s+")) {
+        for (String word : input.strip().split("\\p{javaWhitespace}+")) {
             int from = 0;
             int at = 0;
             while (at < word.length()) {
                 String symbol = symbol(word, at);
                 if (symbol == null) {
-                    at++;
+                    at += Character.charCount(word.codePointAt(at));
                     continue;
                 }
                 if (at > from) {
