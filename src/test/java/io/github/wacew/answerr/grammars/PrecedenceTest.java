@@ -1,9 +1,11 @@
 package io.github.wacew.answerr.grammars;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.github.wacew.answerr.Expr;
 import io.github.wacew.answerr.Precedence;
+import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
@@ -14,19 +16,38 @@ class PrecedenceTest {
         Precedence comparison = Precedence.lowestFirst().nonassoc("==").left("+");
         assertEquals(Optional.empty(), comparison.of("a == b == c"));
         assertEquals(Optional.empty(), comparison.of("a == b + c == d"));
-        assertEquals(
-                "(a == (b == c))", String.valueOf(comparison.of("a == (b == c)").orElseThrow()));
+        Expr grouped = comparison.of("a == (b == c)").orElseThrow();
+        Expr inner = new Expr.Binary("==", new Expr.Atom("b"), new Expr.Atom("c"));
+        assertEquals(new Expr.Binary("==", new Expr.Atom("a"), inner), grouped);
+        assertEquals("(a == (b == c))", grouped.toString());
     }
 
     @Test
     void extendsAPrefixOperandOverHigherLevels() {
-        assertEquals(
-                "(x ^ (- (y ^ z)))",
-                String.valueOf(CalculatorTest.MATH.of("x ^ - y ^ z").orElseThrow()));
+        Expr power = CalculatorTest.MATH.of("x ^ - y ^ z").orElseThrow();
+        Expr exponent = new Expr.Binary("^", new Expr.Atom("y"), new Expr.Atom("z"));
+        assertEquals(new Expr.Binary("^", new Expr.Atom("x"), new Expr.Unary("-", exponent)), power);
+        assertEquals("(x ^ (- (y ^ z)))", power.toString());
     }
 
     @Test
-    void keepsAlphanumericOperatorsWholeInEveryPlane() {
+    void refusesTemplatesItCouldNotReadOneWay() {
+        Precedence table = Precedence.lowestFirst().left("?");
+        assertThrows(IllegalArgumentException.class, () -> table.mixfix("_", "?", "_", ":", "_"));
+        assertThrows(IllegalArgumentException.class, () -> table.mixfix("[", "_", "_", "]"));
+        assertThrows(IllegalArgumentException.class, () -> table.mixfix("(", "_", ")"));
+    }
+
+    @Test
+    void readsTheLongestSymbolThatAParenthesisStarts() {
+        Precedence bananas = Precedence.lowestFirst().left("+").mixfix("(|", "_", "|)");
+        Expr x = new Expr.Atom("x");
+        assertEquals(Optional.of(new Expr.Mixfix(List.of("(|", "_", "|)"), List.of(x))), bananas.of("(|x|)"));
+        assertEquals(Optional.of(x), bananas.of("(x)"));
+    }
+
+    @Test
+    void recognizesSupplementaryLetterOperatorsAtWordBoundaries() {
         Precedence italic = Precedence.lowestFirst().left("𝑥");
         assertEquals(Optional.of(new Expr.Atom("y𝑥z")), italic.of("y𝑥z"));
         assertEquals(

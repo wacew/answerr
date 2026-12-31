@@ -1,12 +1,11 @@
 package io.github.wacew.answerr;
 
 import java.util.ArrayDeque;
-import java.util.BitSet;
 import java.util.Deque;
 import java.util.List;
 import java.util.function.Supplier;
-import org.antlr.v4.runtime.BufferedTokenStream;
 import org.antlr.v4.runtime.CharStream;
+import org.antlr.v4.runtime.NoViableAltException;
 import org.antlr.v4.runtime.Parser;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.Token;
@@ -22,6 +21,7 @@ import org.antlr.v4.runtime.dfa.DFA;
 import org.antlr.v4.runtime.tree.ErrorNode;
 import org.antlr.v4.runtime.tree.ParseTreeListener;
 import org.antlr.v4.runtime.tree.TerminalNode;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 final class Meter {
 
@@ -29,6 +29,8 @@ final class Meter {
 
     private final Demands capacity;
     private final CharStream chars;
+    private boolean lexerOnly;
+    private int channel = Token.DEFAULT_CHANNEL;
     private long tokens;
     private long depth;
     private long deepest;
@@ -36,9 +38,10 @@ final class Meter {
     private long fullContext;
     private long transitions;
     private long ambiguities;
-    private String[] rules;
-    private Token excess;
-    private String reason;
+    private @Nullable Excess excess;
+    private @Nullable Throwable halt;
+
+    private record Excess(Token token, String reason) {}
 
     Meter(Demands capacity, CharStream chars) {
         this.capacity = capacity;
@@ -49,39 +52,69 @@ final class Meter {
         return new Demands(tokens, deepest, lookahead, fullContext, transitions, ambiguities);
     }
 
-    void count(BufferedTokenStream stream) {
-        for (Token token : stream.getTokens()) {
-            if (token.getChannel() == Token.DEFAULT_CHANNEL && token.getType() != Token.EOF) {
-                exceed("tokens", ++tokens, capacity.tokens(), token, -1, NOTHING);
-            }
+    <T extends Throwable> T halt(T signal) {
+        if (halt == null) {
+            halt = signal;
+        }
+        return signal;
+    }
+
+    @Nullable
+    Throwable halted() {
+        return halt;
+    }
+
+    void proceed() {
+        if (halt instanceof RuntimeException failure) {
+            throw failure;
+        }
+        if (halt instanceof Error failure) {
+            throw failure;
         }
     }
 
-    void attach(Parser parser, long stack, boolean last) {
-        rules = parser.getRuleNames();
-        lookahead = 1;
-        exceed("lookahead", lookahead, capacity.lookahead(), parser.getCurrentToken(), -1, NOTHING);
+    void lexerOnly(int channel) {
+        lexerOnly = true;
+        this.channel = channel;
+    }
+
+    void count(Token token) {
+        if (token.getChannel() != channel && token.getType() != Token.EOF) {
+            return;
+        }
+        if (token.getType() != Token.EOF) {
+            exceed("tokens", ++tokens, capacity.tokens(), token, null, NOTHING);
+        }
+        if (!lexerOnly && lookahead == 0) {
+            lookahead = 1;
+            exceed("lookahead", lookahead, capacity.lookahead(), token, null, NOTHING);
+        }
+    }
+
+    void attach(Parser parser, long stack) {
+        String[] rules = parser.getRuleNames();
         parser.addParseListener(new ParseTreeListener() {
             @Override
             public void enterEveryRule(ParserRuleContext context) {
-                deepest = Math.max(deepest, ++depth);
+                measureDepth(context, ++depth, rules);
                 if (depth > stack) {
-                    if (!last) {
-                        throw new Gate.Deeper();
+                    if (stack < Stack.MOST) {
+                        throw halt(new Gate.Deeper());
                     }
-                    throw new Gate.Stop(
+                    throw halt(new Gate.Stop(
                             Gate.Refused.Kind.STACK,
                             parser.getCurrentToken(),
-                            stack == Stack.MOST
-                                    ? tooDeep(stack)
-                                    : "the parse is deeper than " + count(stack, "level") + ", which "
-                                            + count(rules.length, "rule") + " reach over " + count(tokens, "token")
-                                            + " and <EOF> only if a rule recurses without consuming input");
+                            tooDeep()
+                                    + (rules.length * (tokens + 1) < depth
+                                            ? "; its rules cannot nest that deep over this input unless one"
+                                                    + " recurses without consuming input"
+                                            : "")));
                 }
             }
 
             @Override
             public void exitEveryRule(ParserRuleContext context) {
+                proceed();
                 depth--;
             }
 
@@ -104,8 +137,10 @@ final class Meter {
                 Token at = input.LT(1);
                 try {
                     return super.adaptivePredict(input, decision, outerContext);
+                } catch (NoViableAltException failure) {
+                    throw Gate.reported(parser, failure);
                 } finally {
-                    int rule = atn.getDecisionState(decision).ruleIndex;
+                    String rule = rules[atn.getDecisionState(decision).ruleIndex];
                     int stop = Math.max(_sllStopIndex, _llStopIndex);
                     long read = stop - start + 1 > lookahead ? onChannel(input, start, stop) : 0;
                     if (read > lookahead) {
@@ -144,17 +179,16 @@ final class Meter {
         parser.setInterpreter(simulator);
     }
 
-    void tree(ParserRuleContext root) {
+    void tree(ParserRuleContext root, String[] rules) {
         Deque<ParserRuleContext> nodes = new ArrayDeque<>(List.of(root));
         Deque<Long> levels = new ArrayDeque<>(List.of(1L));
         while (!nodes.isEmpty()) {
             ParserRuleContext node = nodes.pop();
             long level = levels.pop();
             if (level > Stack.MOST) {
-                throw new Gate.Stop(Gate.Refused.Kind.STACK, node.getStart(), tooDeep(Stack.MOST));
+                throw halt(new Gate.Stop(Gate.Refused.Kind.STACK, node.getStart(), tooDeep()));
             }
-            deepest = Math.max(deepest, level);
-            exceed("depth", level, capacity.depth(), node.getStart(), node.getRuleIndex(), NOTHING);
+            measureDepth(node, level, rules);
             for (int i = node.getChildCount() - 1; i >= 0; i--) {
                 if (node.getChild(i) instanceof ParserRuleContext child) {
                     nodes.push(child);
@@ -164,39 +198,38 @@ final class Meter {
         }
     }
 
+    private void measureDepth(ParserRuleContext node, long level, String[] rules) {
+        deepest = Math.max(deepest, level);
+        int rule = node.getRuleIndex();
+        exceed("depth", level, capacity.depth(), node.getStart(), rule < 0 ? null : rules[rule], NOTHING);
+    }
+
     void verify() {
+        proceed();
         if (excess != null) {
-            throw new Gate.Stop(Gate.Refused.Kind.CAPACITY, excess, reason);
+            throw halt(new Gate.Stop(Gate.Refused.Kind.CAPACITY, excess.token(), excess.reason()));
         }
     }
 
-    String rule(ParserRuleContext context) {
-        return rules[context.getRuleIndex()];
-    }
-
-    private void exceed(String demand, long amount, long limit, Token at, int rule, Supplier<String> detail) {
-        if (amount > limit && (excess == null || at.getTokenIndex() < excess.getTokenIndex())) {
-            excess = at;
-            reason = demand + " " + amount + (rule < 0 ? "" : " in rule " + rules[rule]) + ", over the capacity of "
-                    + limit + detail.get();
+    private void exceed(
+            String demand, long amount, long limit, Token at, @Nullable String rule, Supplier<String> detail) {
+        Excess previous = excess;
+        if (amount > limit
+                && (previous == null || at.getTokenIndex() < previous.token().getTokenIndex())) {
+            String reason = "the " + demand + " demand is " + amount + (rule == null ? "" : " in rule " + rule)
+                    + ", over the capacity of " + limit + detail.get();
+            excess = new Excess(at, reason);
         }
     }
 
-    private static String count(long amount, String noun) {
-        return amount + " " + noun + (amount == 1 ? "" : "s");
-    }
-
-    private static String tooDeep(long stack) {
-        return "the parse is deeper than " + stack + " levels, the most the gate supports";
+    private static String tooDeep() {
+        return "the parse is deeper than " + Stack.MOST + " levels, the most the gate supports";
     }
 
     private String tie(AmbiguityInfo ambiguity) {
-        BitSet tied = ambiguity.ambigAlts != null ? ambiguity.ambigAlts : ambiguity.configs.getAlts();
-        List<String> numbers = tied.stream().mapToObj(String::valueOf).toList();
+        List<String> numbers =
+                ambiguity.ambigAlts.stream().mapToObj(String::valueOf).toList();
         String reading = "after reading '" + span(ambiguity.input, ambiguity.startIndex, ambiguity.stopIndex) + "'";
-        if (numbers.size() < 2) {
-            return "ANTLR reports an ambiguity " + reading;
-        }
         return "alternatives " + String.join(", ", numbers.subList(0, numbers.size() - 1)) + " and " + numbers.getLast()
                 + (numbers.size() == 2 ? " both" : " all") + " fit " + reading + ", and ANTLR takes "
                 + numbers.getFirst();
@@ -206,7 +239,7 @@ final class Meter {
         int from = -1;
         int to = -1;
         boolean end = false;
-        for (int index = start; index <= Math.max(start, stop) && !end; index++) {
+        for (int index = start; index <= stop && !end; index++) {
             Token token = input.get(index);
             end = token.getType() == Token.EOF;
             if (!end && token.getChannel() == Token.DEFAULT_CHANNEL) {

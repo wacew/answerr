@@ -2,7 +2,9 @@ package io.github.wacew.answerr;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.List;
 import java.util.Objects;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 public sealed interface Expr {
 
@@ -24,7 +26,7 @@ public sealed interface Expr {
         }
 
         @Override
-        public boolean equals(Object other) {
+        public boolean equals(@Nullable Object other) {
             return other instanceof Expr expr && same(this, expr);
         }
 
@@ -47,7 +49,56 @@ public sealed interface Expr {
         }
 
         @Override
-        public boolean equals(Object other) {
+        public boolean equals(@Nullable Object other) {
+            return other instanceof Expr expr && same(this, expr);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash(this);
+        }
+
+        @Override
+        public String toString() {
+            return render(this);
+        }
+    }
+
+    record Postfix(String operator, Expr operand) implements Expr {
+        public Postfix {
+            Objects.requireNonNull(operator, "operator");
+            Objects.requireNonNull(operand, "operand");
+        }
+
+        @Override
+        public boolean equals(@Nullable Object other) {
+            return other instanceof Expr expr && same(this, expr);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash(this);
+        }
+
+        @Override
+        public String toString() {
+            return render(this);
+        }
+    }
+
+    record Mixfix(List<String> template, List<Expr> operands) implements Expr {
+        public Mixfix {
+            template = List.copyOf(template);
+            operands = List.copyOf(operands);
+            long holes = template.stream().filter("_"::equals).count();
+            if (holes != operands.size()) {
+                throw new IllegalArgumentException("'" + String.join(" ", template)
+                        + "' needs as many operands as holes: " + holes + ", not " + operands.size());
+            }
+        }
+
+        @Override
+        public boolean equals(@Nullable Object other) {
             return other instanceof Expr expr && same(this, expr);
         }
 
@@ -91,6 +142,20 @@ public sealed interface Expr {
                     lefts.push(binary.right());
                     rights.push(other.right());
                 }
+                case Postfix postfix -> {
+                    if (!(right instanceof Postfix other) || !postfix.operator().equals(other.operator())) {
+                        return false;
+                    }
+                    lefts.push(postfix.operand());
+                    rights.push(other.operand());
+                }
+                case Mixfix mixfix -> {
+                    if (!(right instanceof Mixfix other) || !mixfix.template().equals(other.template())) {
+                        return false;
+                    }
+                    mixfix.operands().forEach(lefts::push);
+                    other.operands().forEach(rights::push);
+                }
             }
         }
         return true;
@@ -111,6 +176,14 @@ public sealed interface Expr {
                     hash = 31 * hash + binary.operator().hashCode() + 2;
                     nodes.push(binary.right());
                     nodes.push(binary.left());
+                }
+                case Postfix postfix -> {
+                    hash = 31 * hash + postfix.operator().hashCode() + 3;
+                    nodes.push(postfix.operand());
+                }
+                case Mixfix mixfix -> {
+                    hash = 31 * hash + mixfix.template().hashCode() + 4;
+                    mixfix.operands().reversed().forEach(nodes::push);
                 }
             }
         }
@@ -135,6 +208,20 @@ public sealed interface Expr {
                     parts.push(" " + binary.operator() + " ");
                     parts.push(binary.left());
                     parts.push("(");
+                }
+                case Postfix postfix -> {
+                    parts.push(" " + postfix.operator() + ")");
+                    parts.push(postfix.operand());
+                    parts.push("(");
+                }
+                case Mixfix mixfix -> {
+                    parts.push(")");
+                    int operand = mixfix.operands().size();
+                    for (int i = mixfix.template().size() - 1; i >= 0; i--) {
+                        String part = mixfix.template().get(i);
+                        parts.push(part.equals("_") ? mixfix.operands().get(--operand) : part);
+                        parts.push(i == 0 ? "(" : " ");
+                    }
                 }
                 case String literal -> text.append(literal);
                 default -> throw new IllegalStateException();

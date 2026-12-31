@@ -1,5 +1,6 @@
 package io.github.wacew.answerr.grammars;
 
+import static io.github.wacew.answerr.Gate.Refused.Kind.SYNTAX;
 import static io.github.wacew.answerr.GateAssertions.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -7,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import io.github.wacew.answerr.Expr;
 import io.github.wacew.answerr.Family;
 import io.github.wacew.answerr.Gate;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 class ArithmeticTest {
@@ -40,11 +42,18 @@ class ArithmeticTest {
 
     @Test
     void leavesPowerLeftAssociative() {
-        assertCounterexample(ARITHMETIC, CalculatorTest.MATH, Family.words("x * ^ ( )", 6), "x ^ x ^ x");
+        Family.Divergence<Expr> power =
+                assertCounterexample(ARITHMETIC, CalculatorTest.MATH, Family.words("x * ^ ( )", 6), "x ^ x ^ x");
+        Expr x = new Expr.Atom("x");
+        Expr selfPower = new Expr.Binary("^", x, x);
+        FamilyTest.assertInterpretations(power, new Expr.Binary("^", x, selfPower), new Expr.Binary("^", selfPower, x));
     }
 
     @Test
     void signsOnlyAtoms() {
-        assertCounterexample(ARITHMETIC, CalculatorTest.AS_WRITTEN, CalculatorTest.WORDS, "- ( x )");
+        Family.Divergence<Expr> sign =
+                assertCounterexample(ARITHMETIC, CalculatorTest.AS_WRITTEN, CalculatorTest.WORDS, "- ( x )");
+        assertEquals(Optional.of(new Expr.Unary("-", new Expr.Atom("x"))), sign.expected());
+        assertEquals("(", FamilyTest.assertRefusal(sign, SYNTAX).culprit());
     }
 }

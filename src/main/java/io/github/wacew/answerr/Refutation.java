@@ -1,5 +1,7 @@
 package io.github.wacew.answerr;
 
+import org.checkerframework.checker.nullness.qual.Nullable;
+
 public final class Refutation extends AssertionError {
 
     private static final int[][] EAST_ASIAN_WIDE = {
@@ -17,9 +19,9 @@ public final class Refutation extends AssertionError {
     };
 
     private final Gate.Verdict<?> verdict;
-    private final Object claim;
+    private final @Nullable Object claim;
 
-    private Refutation(String input, String reason, Gate.Verdict<?> verdict, Object claim) {
+    private Refutation(String input, String reason, Gate.Verdict<?> verdict, @Nullable Object claim) {
         super(subject(input, claim) + reason + snippet(input, verdict));
         this.verdict = verdict;
         this.claim = claim;
@@ -37,7 +39,7 @@ public final class Refutation extends AssertionError {
         return line.lines().count() == 1 ? "'" + line + "'" : "";
     }
 
-    private static String subject(String input, Object claim) {
+    private static String subject(String input, @Nullable Object claim) {
         if (claim == null || claim.equals(input)) {
             String source = source(input);
             return source.isEmpty() ? "" : source + ": ";
@@ -116,7 +118,7 @@ public final class Refutation extends AssertionError {
         return verdict;
     }
 
-    public Object claim() {
+    public @Nullable Object claim() {
         return claim;
     }
 }

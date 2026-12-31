@@ -5,7 +5,11 @@ start
     ;
 
 expression
-    : '-'? term (('+' | '-') term)*
+    : sign term (('+' | '-') term)*
+    ;
+
+sign
+    : '-'?
     ;
 
 term

@@ -9,3 +9,7 @@ grammar Overflow;
 start
     : 'x' { fall(0); } EOF
     ;
+
+nest[int levels]
+    : { if ($levels > 0) nest($levels - 1); }
+    ;
